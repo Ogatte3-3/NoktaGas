@@ -1,4 +1,6 @@
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import boto3
 
@@ -6,6 +8,7 @@ import boto3
 dynamodb = boto3.resource('dynamodb')
 meta_table = dynamodb.Table('CihazMeta')
 yetki_table = dynamodb.Table('KullaniciCihazYetki')
+TURKEY_TZ = ZoneInfo("Europe/Istanbul")
 
 CORS_HEADERS = {
     'Access-Control-Allow-Origin': '*',
@@ -30,16 +33,22 @@ def normalize_username(username):
 def get_allowed_device_metadata(allowed_devices):
     """CihazMeta tablosunu sayfalayarak yalnızca yetkili cihazları döndürür."""
     allowed_device_set = {str(device) for device in allowed_devices}
+    simdi = datetime.now(TURKEY_TZ).isoformat()
     devices = []
     scan_kwargs = {}
 
     while True:
         scan_response = meta_table.scan(**scan_kwargs)
-        devices.extend(
-            item
-            for item in scan_response.get('Items', [])
-            if str(item.get('CihazSeriNo')) in allowed_device_set
-        )
+        for item in scan_response.get('Items', []):
+            if str(item.get('CihazSeriNo')) not in allowed_device_set:
+                continue
+            takip = item.pop('DolumIzleme', None) or {}
+            durum = takip.get('Durum', 'izleniyor')
+            if durum in ('aday', 'dolumda') and takip.get('GecerlilikSonu', '') <= simdi:
+                durum = 'belirsiz'
+            item['DolumDurumu'] = durum
+            item['IsFilling'] = durum == 'dolumda'
+            devices.append(item)
 
         last_key = scan_response.get('LastEvaluatedKey')
         if not last_key:

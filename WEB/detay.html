@@ -975,6 +975,8 @@
                             <div>Son İletişim:<br>${sonIletisim}</div>
                             <div>Son Seviye Değişimi:<br>${sonSeviyeDegisimi}</div>
                         </div>
+                        ${tank.DolumDurumu === 'belirsiz'
+                            ? '<p class="tank-last-fill" role="status">Dolum durumu belirsiz</p>' : ''}
                     </div>
                 </div>
             `;

@@ -1,10 +1,13 @@
 import json
 import boto3
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from boto3.dynamodb.types import TypeSerializer
+from botocore.exceptions import ClientError
 
 dynamodb = boto3.resource('dynamodb')
+transaction_client = boto3.client('dynamodb')
 ses_client = boto3.client('ses', region_name='eu-north-1')
 
 meta_table = dynamodb.Table('CihazMeta')
@@ -16,6 +19,145 @@ TURKEY_TZ = ZoneInfo('Europe/Istanbul')
 # Gönderici her zaman yetkili/doğrulanmış adres olmalı
 DEFAULT_ADMIN_MAIL = "tekinoguzhana@gmail.com"
 SENDER_IDENTITY = f"NoktaGAZ LPG Ölçüm Sistemi <{DEFAULT_ADMIN_MAIL}>"
+
+DOLUM_BASLANGIC_FARKI = Decimal("5")
+DOLUM_ARTIS_FARKI = Decimal("2")
+DOLUM_ZAMAN_ASIMI = timedelta(minutes=45)
+
+
+def dolum_durumunu_hesapla(onceki, seviye, simdi):
+    """Yeni ölçümü değerlendir ve varsa tamamlanan dolumun sınırlarını döndür."""
+    durum = onceki.get("Durum", "izleniyor")
+    gecerli = onceki.get("GecerlilikSonu", "") > simdi.isoformat()
+    takip = {
+        "Durum": "izleniyor",
+        "Baslangic": seviye,
+        "GecerlilikSonu": (simdi + DOLUM_ZAMAN_ASIMI).isoformat(),
+    }
+    if not gecerli:
+        if durum in ("aday", "dolumda"):
+            takip["Durum"] = "belirsiz"
+        return takip, None
+
+    baslangic = onceki["Baslangic"]
+    takip["Baslangic"] = min(baslangic, seviye)
+    if durum in ("izleniyor", "belirsiz"):
+        if seviye - baslangic >= DOLUM_BASLANGIC_FARKI:
+            takip.update(Durum="aday", Tepe=seviye, SonBelirginTepe=seviye, SabitOlcum=0)
+        return takip, None
+
+    if durum == "aday" and seviye - baslangic < DOLUM_BASLANGIC_FARKI:
+        return takip, None
+
+    tepe = max(onceki["Tepe"], seviye)
+    belirgin_tepe = onceki["SonBelirginTepe"]
+    if tepe - belirgin_tepe >= DOLUM_ARTIS_FARKI:
+        belirgin_tepe, sabit_olcum = tepe, 0
+    else:
+        sabit_olcum = onceki["SabitOlcum"] + 1
+    if sabit_olcum >= 2:
+        takip["Baslangic"] = seviye
+        return takip, (baslangic, tepe)
+
+    takip.update(
+        Durum="dolumda", Baslangic=baslangic, Tepe=tepe,
+        SonBelirginTepe=belirgin_tepe, SabitOlcum=sabit_olcum,
+    )
+    return takip, None
+
+
+def olcum_kaydet(anahtar, eski_meta, alanlar, dolum_ozeti):
+    alan_adlari = {f"#alan{i}": ad for i, ad in enumerate(alanlar)}
+    degerler = {f":deger{i}": deger for i, deger in enumerate(alanlar.values())}
+    atamalar = []
+    for i, ad in enumerate(alanlar):
+        deger = f":deger{i}"
+        if ad in ("KritikSeviye", "YetkiliMail"):
+            deger = f"if_not_exists(#alan{i}, {deger})"
+        atamalar.append(f"#alan{i} = {deger}")
+    if "SonIletisim" in eski_meta:
+        kosul = "SonIletisim = :onceki"
+        degerler[":onceki"] = eski_meta["SonIletisim"]
+    else:
+        kosul = "attribute_not_exists(SonIletisim)"
+    guncelleme = {
+        "UpdateExpression": f"SET {', '.join(atamalar)}",
+        "ConditionExpression": kosul,
+        "ExpressionAttributeNames": alan_adlari,
+        "ExpressionAttributeValues": degerler,
+    }
+    if dolum_ozeti is None:
+        meta_table.update_item(Key=anahtar, **guncelleme)
+        return
+
+    serialize = TypeSerializer().serialize
+    guncelleme["ExpressionAttributeValues"] = {ad: serialize(v) for ad, v in degerler.items()}
+    transaction_client.transact_write_items(TransactItems=[
+        {"Update": {
+            "TableName": meta_table.name,
+            "Key": {ad: serialize(v) for ad, v in anahtar.items()},
+            **guncelleme,
+        }},
+        {"Put": {
+            "TableName": log_table.name,
+            "Item": {ad: serialize(v) for ad, v in dolum_ozeti.items()},
+        }},
+    ])
+
+
+def telemetri_kaydet(anahtar, eski_meta, seviye, alarm, simdi, timestamp, silinme_zamani):
+    current_time = simdi.isoformat()
+    for deneme in range(3):
+        if (eski_meta.get("SonIletisim") or "") >= current_time:
+            # Eşzamanlı çalışan daha yeni ölçüm zaten kaydedilmiş.
+            return False
+
+        eski_oran = eski_meta.get("SonDolulukOrani")
+        son_degisiklik = eski_meta.get("SonSeviyeDegisimi", eski_meta.get("SonGuncelleme", current_time))
+        if eski_oran != seviye:
+            son_degisiklik = current_time
+
+        takip, tamamlanan = dolum_durumunu_hesapla(eski_meta.get("DolumIzleme") or {}, seviye, simdi)
+        alanlar = {
+            "SonDolulukOrani": seviye,
+            "SonIletisim": current_time,
+            "SonSeviyeDegisimi": son_degisiklik,
+            "SonGuncelleme": current_time,
+            "DolumIzleme": takip,
+            "IsFilling": takip["Durum"] == "dolumda",
+            "FillStartPercent": takip["Baslangic"],
+            "KritikSeviye": Decimal("20"),
+            "AlarmGonderildi": alarm,
+            "YetkiliMail": DEFAULT_ADMIN_MAIL,
+        }
+        dolum_ozeti = None
+        if tamamlanan is not None:
+            baslangic, tepe = tamamlanan
+            dolum_ozeti = {
+                "CihazSeriNo": anahtar["CihazSeriNo"],
+                "DepoId#ZamanDamgasi": f"{anahtar['DepoId']}#DOLUM#{timestamp}",
+                "LogTipi": "DOLUM_OZETI",
+                "IslemTipi": "DOLUM_OZETI",
+                "BaslangicYuzdesi": baslangic,
+                "BitisYuzdesi": tepe,
+                "Fark": tepe - baslangic,
+                "Tarih": current_time,
+                "SilinmeZamani": silinme_zamani,
+            }
+        try:
+            olcum_kaydet(anahtar, eski_meta, alanlar, dolum_ozeti)
+            return True
+        except ClientError as error:
+            code = error.response["Error"]["Code"]
+            reasons = {reason.get("Code") for reason in error.response.get("CancellationReasons", [])}
+            concurrent = (
+                code == "ConditionalCheckFailedException"
+                or (code == "TransactionCanceledException"
+                    and bool(reasons & {"ConditionalCheckFailed", "TransactionConflict"}))
+            )
+            if not concurrent or deneme == 2:
+                raise
+            eski_meta = meta_table.get_item(Key=anahtar, ConsistentRead=True).get("Item", {})
 
 
 def lambda_handler(event, context):
@@ -45,9 +187,12 @@ def lambda_handler(event, context):
 
                 try:
                     anlik_yuzde = Decimal(str(value))
+                    if not anlik_yuzde.is_finite() or not 0 <= anlik_yuzde <= 100:
+                        raise ValueError("Ölçüm 0 ile 100 arasında olmalı.")
 
                     # CihazMeta'dan deponun mevcut durumunu çek
-                    meta_response = meta_table.get_item(Key={'CihazSeriNo': cihaz_id, 'DepoId': depo_id})
+                    anahtar = {'CihazSeriNo': cihaz_id, 'DepoId': depo_id}
+                    meta_response = meta_table.get_item(Key=anahtar, ConsistentRead=True)
                     eski_meta = meta_response.get('Item', {})
 
                     istasyon_adi = eski_meta.get('IstasyonAdi', cihaz_id)
@@ -68,50 +213,10 @@ def lambda_handler(event, context):
                         hedef_mailler = [DEFAULT_ADMIN_MAIL]
                     # -----------------------------------
 
-                    eski_oran = eski_meta.get('SonDolulukOrani', anlik_yuzde)
-                    eski_is_filling = eski_meta.get('IsFilling', False)
-                    eski_fill_start = eski_meta.get('FillStartPercent', anlik_yuzde)
                     kritik_seviye = eski_meta.get('KritikSeviye', Decimal('20'))
                     alarm_gonderildi = eski_meta.get('AlarmGonderildi', False)
 
-                    yeni_is_filling = eski_is_filling
-                    yeni_fill_start = eski_fill_start
                     yeni_alarm_durumu = alarm_gonderildi
-
-                    # Eski kayıtlar için bilinen en iyi başlangıç değeri SonGuncelleme'dir.
-                    # Bundan sonra yalnızca doluluk yüzdesi gerçekten değişirse ilerletilir.
-                    son_seviye_degisimi = eski_meta.get(
-                        'SonSeviyeDegisimi',
-                        eski_meta.get('SonGuncelleme', current_time)
-                    )
-                    if not eski_meta or anlik_yuzde != eski_oran:
-                        son_seviye_degisimi = current_time
-
-                    # --- Dolum Algoritmaları ---
-                    if anlik_yuzde > eski_oran:
-                        if not eski_is_filling:
-                            yeni_is_filling = True
-                            yeni_fill_start = eski_oran
-                            print(f"   [{depo_id}] 📈 Dolum başladı tetiklendi. Başlangıç: %{yeni_fill_start}")
-                    elif anlik_yuzde < eski_oran:
-                        if eski_is_filling:
-                            dolum_miktari = eski_oran - eski_fill_start
-                            if dolum_miktari > 0:
-                                print(f"   [{depo_id}] 📉 Dolum bitti. Fark: %{dolum_miktari} | Log yazılıyor...")
-                                log_table.put_item(
-                                    Item={
-                                        'CihazSeriNo': cihaz_id,
-                                        'DepoId#ZamanDamgasi': f"{depo_id}#DOLUM#{timestamp}",
-                                        'LogTipi': 'DOLUM_OZETI',
-                                        'IslemTipi': 'DOLUM_OZETI',
-                                        'BaslangicYuzdesi': yeni_fill_start,
-                                        'BitisYuzdesi': eski_oran,
-                                        'Fark': dolum_miktari,
-                                        'Tarih': current_time,
-                                        'SilinmeZamani': silinme_zamani
-                                    }
-                                )
-                            yeni_is_filling = False
 
                     # --- Akıllı SES HTML Alarm Algoritması ---
                     if anlik_yuzde <= kritik_seviye:
@@ -172,23 +277,10 @@ def lambda_handler(event, context):
 
                     # --- Veritabanı Kayıt İşlemleri ---
 
-                    eski_meta['CihazSeriNo'] = cihaz_id
-                    eski_meta['DepoId'] = depo_id
-                    eski_meta['SonDolulukOrani'] = anlik_yuzde
-                    eski_meta['SonIletisim'] = current_time
-                    eski_meta['SonSeviyeDegisimi'] = son_seviye_degisimi
-                    # Geriye uyumluluk: mevcut ekran ve entegrasyonlar bu alanı kullanıyor.
-                    eski_meta['SonGuncelleme'] = current_time
-                    eski_meta['IsFilling'] = yeni_is_filling
-                    eski_meta['FillStartPercent'] = yeni_fill_start
-                    eski_meta['KritikSeviye'] = kritik_seviye
-                    eski_meta['AlarmGonderildi'] = yeni_alarm_durumu
-
-                    # Eğer JSON'dan ilk defa okunduysa, varsayılan DB kaydında da String formatında görünsün
-                    if 'YetkiliMail' not in eski_meta:
-                        eski_meta['YetkiliMail'] = DEFAULT_ADMIN_MAIL
-
-                    meta_table.put_item(Item=eski_meta)
+                    if not telemetri_kaydet(
+                        anahtar, eski_meta, anlik_yuzde, yeni_alarm_durumu, now_tr, timestamp, silinme_zamani
+                    ):
+                        continue
                     print(f"   [{depo_id}] ✅ CihazMeta tablosu başarıyla güncellendi.")
 
                     # 2. Geçici Log Tablosuna Yaz
